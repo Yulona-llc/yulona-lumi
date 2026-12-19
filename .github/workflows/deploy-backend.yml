@@ -10,7 +10,9 @@
 # - Nothing runs until the repository VARIABLE BACKEND_DEPLOY_ENABLED is set to "true" (Settings > Secrets and
 #   variables > Actions > Variables). Set it only after the VM, the runner and /opt/yulona/deploy/.env exist.
 # - Runs only on pushes to main (never on pull requests), tests first, secrets stay in /opt/yulona/deploy/.env.
-# - The deploy jobs run on a self-hosted runner on the VM labelled `yulona-vpc` (no inbound SSH needed).
+# - The deploy jobs run on GitHub-hosted runners, assume an AWS role through OIDC and run a fixed SSM document on the VM
+#   (no runner on the VM, no inbound SSH). Repository variables AWS_DEPLOY_ROLE_ARN, AWS_DEPLOY_REGION,
+#   DEPLOY_INSTANCE_ID and DEPLOY_OPS_BUCKET are set by the yulona-infra Terraform.
 name: deploy-backend
 on:
   push:
@@ -174,57 +176,61 @@ jobs:
   deploy-api:
     needs: [changes, image-api]
     if: ${{ needs.changes.outputs.api == 'true' }}
-    runs-on: [self-hosted, yulona-vpc]
-    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
     steps:
-      - name: Checkout the deploy scripts for this commit
+      - name: Checkout (for deploy/ci/ssm-run.sh at this commit)
         uses: actions/checkout@v4
-      - uses: docker/login-action@v3
+      - uses: aws-actions/configure-aws-credentials@v4
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Roll out api + worker
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_DEPLOY_REGION }}
+      - name: Roll out api + worker on the VM (SSM)
         env:
-          YULONA_ROOT: /opt/yulona
           IMAGE: ${{ needs.image-api.outputs.image }}:${{ github.sha }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUCKET: ${{ vars.DEPLOY_OPS_BUCKET }}
+          INSTANCE: ${{ vars.DEPLOY_INSTANCE_ID }}
         run: |
           set -euo pipefail
-          test -d "$YULONA_ROOT/deploy" || { echo "missing $YULONA_ROOT/deploy; install the stack under /opt/yulona first"; exit 1; }
-          test -f "$YULONA_ROOT/deploy/.env" || { echo "missing $YULONA_ROOT/deploy/.env; run deploy/setup.sh once"; exit 1; }
-          # Refresh the rollout scripts and compose file. Never touch deploy/.env or the VM's deploy/Caddyfile.
-          install -m 0755 deploy/rollout.sh "$YULONA_ROOT/deploy/rollout.sh"
-          install -m 0755 deploy/rollout-admin-api.sh "$YULONA_ROOT/deploy/rollout-admin-api.sh"
-          install -m 0644 deploy/docker-compose.backend.yml "$YULONA_ROOT/deploy/docker-compose.backend.yml"
-          # Caddy bind-mounts these single files: write in place (cat >) so the running container keeps seeing them.
-          cat deploy/Caddyfile.api > "$YULONA_ROOT/deploy/Caddyfile.api"
-          cat deploy/Caddyfile.proxied > "$YULONA_ROOT/deploy/Caddyfile.proxied"
-          cd "$YULONA_ROOT"
-          ./deploy/rollout.sh "$IMAGE"
+          key="deploy/lumi/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-api"
+          # The short-lived GHCR token reaches the VM through a private, encrypted, one-time S3 object
+          # (SSM command parameters are logged, so secrets never go there). The VM deletes it after reading.
+          printf '%s' "$REGISTRY_TOKEN" | aws s3 cp - "s3://${BUCKET}/${key}" --sse AES256 --only-show-errors
+          deploy/ci/ssm-run.sh yulona-deploy-lumi "$INSTANCE" \
+            service=api "image=${IMAGE}" "sha=${GITHUB_SHA}" "bundle=${key}"
 
   deploy-admin-api:
     # Runs after the api rollout when both changed (the api rollout applies database migrations the admin API
     # may need); runs alone when only the admin API changed.
     needs: [changes, image-admin-api, deploy-api]
     if: ${{ !cancelled() && needs.changes.outputs.admin_api == 'true' && needs.image-admin-api.result == 'success' && (needs.deploy-api.result == 'success' || needs.deploy-api.result == 'skipped') }}
-    runs-on: [self-hosted, yulona-vpc]
-    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
     steps:
-      - name: Checkout the deploy scripts for this commit
+      - name: Checkout (for deploy/ci/ssm-run.sh at this commit)
         uses: actions/checkout@v4
-      - uses: docker/login-action@v3
+      - uses: aws-actions/configure-aws-credentials@v4
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Roll out admin-api only
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_DEPLOY_REGION }}
+      - name: Roll out admin-api only on the VM (SSM)
         env:
-          YULONA_ROOT: /opt/yulona
           IMAGE: ${{ needs.image-admin-api.outputs.image }}:${{ github.sha }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUCKET: ${{ vars.DEPLOY_OPS_BUCKET }}
+          INSTANCE: ${{ vars.DEPLOY_INSTANCE_ID }}
         run: |
           set -euo pipefail
-          test -f "$YULONA_ROOT/deploy/.env" || { echo "missing $YULONA_ROOT/deploy/.env; run deploy/setup.sh once"; exit 1; }
-          install -m 0755 deploy/rollout-admin-api.sh "$YULONA_ROOT/deploy/rollout-admin-api.sh"
-          install -m 0644 deploy/docker-compose.backend.yml "$YULONA_ROOT/deploy/docker-compose.backend.yml"
-          cd "$YULONA_ROOT"
-          ./deploy/rollout-admin-api.sh "$IMAGE"
+          key="deploy/lumi/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-admin"
+          printf '%s' "$REGISTRY_TOKEN" | aws s3 cp - "s3://${BUCKET}/${key}" --sse AES256 --only-show-errors
+          deploy/ci/ssm-run.sh yulona-deploy-lumi "$INSTANCE" \
+            service=admin-api "image=${IMAGE}" "sha=${GITHUB_SHA}" "bundle=${key}"
