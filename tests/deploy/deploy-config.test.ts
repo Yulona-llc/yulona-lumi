@@ -275,10 +275,14 @@ describe("running behind your own reverse proxy", () => {
     }
   });
 
-  test("the workflow copies the Caddy files in place so the bind mounts keep working", () => {
+  test("the workflow never replaces the Caddy files (bind mounts keep working); the VM script rewrites them in place", () => {
     const wf = read(".github/workflows/deploy-backend.yml");
-    expect(wf).toContain('cat deploy/Caddyfile.proxied > "$YULONA_ROOT/deploy/Caddyfile.proxied"');
+    // Caddy bind-mounts single files. `install`/mv swaps the inode and the running container keeps the old file, so the
+    // workflow must not touch them. The deploy runs on the VM through SSM (yulona-deploy-lumi, maintained in the
+    // yulona-infra repo: vm/scripts/deploy-lumi.sh), which writes them in place with `git show <sha>:<file> > <file>`.
     expect(wf).not.toMatch(/install[^\n]*Caddyfile/);
+    expect(wf).not.toMatch(/\bmv\b[^\n]*Caddyfile/);
+    expect(wf).toContain("yulona-deploy-lumi");
   });
 });
 
